@@ -27,6 +27,7 @@ import { homedir } from 'node:os'
 import { join, dirname, resolve, isAbsolute, sep } from 'node:path'
 import { pathInside, safeJoinInside } from './lib/path-safety.mjs'
 import { treeStats } from './lib/tree.mjs'
+import { restoreMembership } from './lib/workspace.mjs'
 
 export const name = 'dsh-session-trash'
 export const inject = ['webServer', 'sessions']
@@ -931,6 +932,16 @@ async function moveSessionToTrash(sid, titleHint, withAttachments, groupTrashId,
   return { ok: true, entry }
 }
 
+async function moveSessionDir(from, to) {
+  try {
+    await fsp.rename(from, to)
+  } catch (e) {
+    if (e.code !== 'EXDEV') throw e
+    await copyThenVerify(from, to)
+    await fsp.rm(from, { recursive: true, force: true })
+  }
+}
+
 async function restoreFromTrash(trashId) {
   await ensureLayout()
   const index = await readIndex()
@@ -944,32 +955,32 @@ async function restoreFromTrash(trashId) {
   if (!pathInside(SESSIONS_DIR, entry.originalDir)) {
     return { ok: false, code: 'BAD_ORIGINAL_DIR', error: '回收站条目记录的原始目录不在会话目录内，已拒绝恢复：' + String(entry.originalDir) }
   }
+  // 先检查清单，避免归属冲突时把目录搬出回收站。
+  const doc = await readWorkspaceDoc()
+  if (!restoreMembership(doc.tables.workspaces, entry)) {
+    return { ok: false, code: 'SESSION_CONFLICT', error: '会话 ID 已重复或属于其他工作区，请先核对工作区清单' }
+  }
   await fsp.mkdir(dirname(entry.originalDir), { recursive: true })
   try {
-    await fsp.rename(payload, entry.originalDir)
+    await moveSessionDir(payload, entry.originalDir)
   } catch (e) {
-    if (e && e.code === 'EXDEV') {
-      await copyThenVerify(payload, entry.originalDir)
-      await fsp.rm(payload, { recursive: true, force: true })
-    } else {
-      return { ok: false, code: 'MOVE_FAILED', error: String(e && e.message) }
-    }
+    if (e.code === 'COPY_VERIFY_FAILED') throw e
+    return { ok: false, code: 'MOVE_FAILED', error: String(e && e.message) }
   }
   dirCache = { at: 0, rows: [] } // 目录刚搬回来，别让旧缓存漏掉它
-  const doc = await readWorkspaceDoc()
-  const ws = entry.workspaceId ? doc.tables.workspaces[entry.workspaceId] : null
-  if (ws) {
-    if (!Array.isArray(ws.sessionIds)) ws.sessionIds = []
-    const at = Math.max(0, Math.min(entry.order >= 0 ? entry.order : ws.sessionIds.length, ws.sessionIds.length))
-    ws.sessionIds.splice(at, 0, entry.sessionId)
-  }
   if (entry.archived && !doc.global.archivedSessionIds.includes(entry.sessionId)) {
     doc.global.archivedSessionIds.push(entry.sessionId)
   }
   if (entry.pinned && !doc.global.pinnedSessionIds.includes(entry.sessionId)) {
     doc.global.pinnedSessionIds.push(entry.sessionId)
   }
-  await writeWorkspaceDoc(doc)
+  try {
+    await writeWorkspaceDoc(doc)
+  } catch (e) {
+    // 搬目录期间宿主可能重写清单。版本复核拒绝写入时，把目录放回去供重试。
+    if (e.code === 'WORKSPACE_STALE') await moveSessionDir(entry.originalDir, payload)
+    throw e
+  }
   index.entries = index.entries.filter((e) => e.trashId !== trashId)
   await writeJsonAtomic(INDEX_PATH, index)
   await journal({ action: 'restore', sid: entry.sessionId, trashId, ok: true })

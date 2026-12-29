@@ -25,7 +25,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/path-safety.test.mjs test/tree.test.mjs",
+    "test": "node --test test/path-safety.test.mjs test/tree.test.mjs test/workspace.test.mjs",
     "selftest": "node selftest.mjs",
     "integration": "node test/integration.mjs"
   },
